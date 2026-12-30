@@ -55,6 +55,17 @@ pub enum ExtensionsBehavior {
     // RemoveExtensions,
 }
 
+impl ExtensionsBehavior {
+    /// Embedded watchOS apps always need their own platform-specific profiles.
+    pub fn with_watch_support(self, has_watch_apps: bool) -> Self {
+        if has_watch_apps {
+            Self::RegisterAll
+        } else {
+            self
+        }
+    }
+}
+
 /// How to decide which ExtensionsBehavior to use
 pub enum ExtensionsBehaviorSelection<C: ExtensionsBehaviorCallback> {
     /// Specify a behavior to use for all apps
