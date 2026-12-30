@@ -3,6 +3,7 @@ use crate::{
         app_groups::AppGroupsApi,
         app_ids::AppIdsApi,
         developer_session::DeveloperSession,
+        device_type::DeveloperDeviceType,
         devices::DevicesApi,
         teams::{DeveloperTeam, TeamsApi},
         v1::capabilities::CapabilitiesApi,
@@ -11,6 +12,7 @@ use crate::{
         TeamSelection,
         application::{Application, SpecialApp},
         builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        bundle::Bundle,
         cert_identity::CertificateIdentity,
         entitlements::get_entitlements,
         sign,
@@ -23,7 +25,10 @@ use crate::{
 };
 
 use apple_codesign_quick::{BundleInputs, macho};
-use idevice::provider::IdeviceProvider;
+#[cfg(feature = "install")]
+use idevice::{
+    IdeviceService, provider::IdeviceProvider, services::companion_proxy::CompanionProxy,
+};
 use rootcause::{option_ext::OptionExt, prelude::*};
 use std::{collections::BTreeMap, path::PathBuf};
 use tracing::{info, warn};
@@ -109,11 +114,33 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         let main_app_name = app.main_app_name()?;
         let main_app_id_str = format!("{}.{}", main_bundle_id, team.team_id);
         app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
+        let watch_bundle_ids = app.watch_bundle_ids();
+
+        // Unsigned CI-built apps do not carry a signed entitlements blob. HealthKit's
+        // required Info.plist privacy keys do survive packaging, so use those keys to
+        // identify every app-ID-bearing bundle that needs the HealthKit App ID service.
+        let healthkit_bundle_ids = app
+            .bundle
+            .collect_app_id_bundles()
+            .into_iter()
+            .filter(|bundle| {
+                bundle
+                    .app_info
+                    .contains_key("NSHealthShareUsageDescription")
+                    || bundle
+                        .app_info
+                        .contains_key("NSHealthUpdateUsageDescription")
+            })
+            .filter_map(|bundle| bundle.bundle_identifier().map(str::to_string))
+            .collect::<std::collections::HashSet<_>>();
 
         let extensions_behavior = self
             .extensions_behavior
             .behavior(app.bundle.app_extensions())
             .await?;
+        // watchOS apps require their own platform-specific profiles.
+        let extensions_behavior =
+            extensions_behavior.with_watch_support(!watch_bundle_ids.is_empty());
         let mut app_ids = app
             .register_app_ids(&extensions_behavior, &mut self.dev_session, &team)
             .await?;
@@ -148,9 +175,28 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         let extensions = app.bundle.app_extensions();
 
         for app_id in app_ids.iter_mut() {
-            // TODO: Parse groups from entitlements and add them properly.
-            // TODO: The app group entitlement is being enabled twice right now if it is specified in the macho
-            // TODO: This works and I have more important things to do right now so I will come back to it later
+            if healthkit_bundle_ids.contains(&app_id.identifier) {
+                let device_type = if watch_bundle_ids.contains(&app_id.identifier) {
+                    Some(DeveloperDeviceType::Watchos)
+                } else {
+                    Some(DeveloperDeviceType::Ios)
+                };
+
+                app_id
+                    .ensure_healthkit_feature(&mut self.dev_session, &team, device_type)
+                    .await
+                    .context(format!(
+                        "Failed to configure HealthKit capability for {}",
+                        app_id.identifier
+                    ))?;
+            }
+
+            // The synthetic sideloading app group is an iOS-side concern.
+            // Do not configure a watchOS App ID through the default iOS endpoint.
+            if watch_bundle_ids.contains(&app_id.identifier) {
+                continue;
+            }
+
             app_id
                 .ensure_group_feature(&mut self.dev_session, &team)
                 .await?;
@@ -234,31 +280,35 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
                 for id in app_ids.into_iter() {
                     let bundle_id = id.identifier.clone();
 
-                    let (profile, ext) = if id.identifier == main_app_id.identifier {
-                        (&main_provisioning_profile, &app.bundle)
+                    let (profile, bundle) = if bundle_id == main_app_id.identifier {
+                        (main_provisioning_profile.clone(), &app.bundle)
                     } else {
-                        (
-                            &self
-                                .dev_session
-                                .download_team_provisioning_profile(&team, &id, None)
-                                .await
-                                .context(format!(
-                                    "Failed to download provisioning profile for {}",
-                                    bundle_id
-                                ))?,
-                            extensions
-                                .iter()
-                                .find(|b| b.bundle_identifier() == Some(&bundle_id))
-                                .ok_or_report()?,
-                        )
+                        let device_type = watch_bundle_ids
+                            .contains(&bundle_id)
+                            .then_some(DeveloperDeviceType::Watchos);
+                        let profile = self
+                            .dev_session
+                            .download_team_provisioning_profile(&team, &id, device_type)
+                            .await
+                            .context(format!(
+                                "Failed to download provisioning profile for {bundle_id}"
+                            ))?;
+                        let bundle = app
+                            .bundle
+                            .collect_app_id_bundles()
+                            .into_iter()
+                            .find(|bundle| bundle.bundle_identifier() == Some(&bundle_id))
+                            .ok_or_report()?;
+                        (profile, bundle)
                     };
 
                     provisioning_profiles.insert(
-                        ext.bundle_dir
+                        bundle
+                            .bundle_dir
                             .strip_prefix(&app.bundle.bundle_dir)?
                             .to_path_buf(),
                         BundleInputs {
-                            entitlements: get_entitlements(&team.team_id, ext, profile)?,
+                            entitlements: get_entitlements(&team.team_id, bundle, &profile)?,
                             profile: Some(profile.encoded_profile.as_ref().to_vec()),
                         },
                     );
@@ -272,18 +322,9 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         info!("Acquired provisioning profile");
 
-        app.bundle.write_info()?;
-        for ext in app.bundle.app_extensions_mut() {
-            ext.write_info()?;
-        }
-        for ext in app.bundle.frameworks_mut() {
-            ext.write_info()?;
-        }
-
-        // isideload_vfs::fs::write(
-        //     app.bundle.bundle_dir.join("embedded.mobileprovision"),
-        //     provisioning_profile.encoded_profile.as_ref(),
-        // )?;
+        // Persist all rewritten Info.plists, including embedded watchOS apps and their extensions,
+        // before apple-codesign scans and signs the bundle tree.
+        app.bundle.write_info_recursive()?;
 
         if let Some(callback) = &progress_callback {
             callback(0.3).await;
@@ -327,9 +368,49 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             .ensure_device_registered(&team, &device_info.name, &device_info.udid, None)
             .await?;
 
+        let app = Application::new(app_path)?;
+        let has_watch_app = !app.bundle.watch_apps().is_empty();
+        if has_watch_app {
+            // Apple Watch companions are exposed by the iPhone's companion_proxy.
+            // Register each paired Watch through Apple's watchOS developer endpoint
+            // before requesting watchOS provisioning profiles.
+            let mut provisioning_companion_proxy =
+                CompanionProxy::connect(device_provider)
+                    .await
+                    .context("Failed to connect to Apple Watch companion proxy")?;
+
+            let paired_watches = provisioning_companion_proxy
+                .get_device_registry()
+                .await
+                .context("Failed to list paired Apple Watch devices")?;
+
+            for watch_udid in paired_watches {
+                let watch_name = provisioning_companion_proxy
+                    .get_value(&watch_udid, "DeviceName")
+                    .await
+                    .ok()
+                    .and_then(|value| value.as_string().map(str::to_string))
+                    .unwrap_or_else(|| "Apple Watch".to_string());
+
+                self.dev_session
+                    .ensure_device_registered(
+                        &team,
+                        &watch_name,
+                        &watch_udid,
+                        Some(DeveloperDeviceType::Watchos),
+                    )
+                    .await
+                    .context("Failed to register paired Apple Watch as a development device")?;
+            }
+
+            // companion_proxy can be invalidated while the iPhone app is installed.
+            // Do not reuse this provisioning connection for the post-install Watch transfer.
+            drop(provisioning_companion_proxy);
+        }
+
         let (signed_app_path, special_app) = self
             .sign_app(
-                app_path,
+                app.bundle.bundle_dir,
                 Some(team),
                 progress_callback,
                 pairing_file,
@@ -350,6 +431,29 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         .await
         .context("Failed to install app on device")?;
 
+        // The iPhone install may leave the embedded Watch app as a process-scoped placeholder.
+        // Re-open the signed bundle before cleanup and install each Watch app directly through
+        // the paired Watch's streaming_zip_conduit service. This is the path physically validated
+        // on watchOS after the signed Watch bundle itself was proven valid.
+        let signed_bundle = Bundle::new(signed_app_path.clone())?;
+        let watch_apps = signed_bundle.watch_apps().to_vec();
+
+        if !watch_apps.is_empty() {
+            info!(
+                "Installing Apple Watch companion app directly with fresh companion proxy connections..."
+            );
+            crate::sideload::watch_install::install_watch_apps(
+                device_provider,
+                &watch_apps,
+                &self.machine_name,
+                |progress| {
+                    info!("Installing Apple Watch app: {}%", progress);
+                },
+            )
+            .await
+            .context("Failed to install Apple Watch companion app")?;
+        }
+
         if self.delete_app_after_install
             && let Err(e) = isideload_vfs::fs::remove_dir_all(signed_app_path)
         {
@@ -359,7 +463,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         Ok(special_app)
     }
 
-    /// Get the developer team according to the configured team selection behavior
+    /// Get the developer team according to the configured team selection behavior.
     pub async fn get_team(&mut self) -> Result<DeveloperTeam, Report> {
         if let Some(team) = &self.team {
             return Ok(team.clone());
